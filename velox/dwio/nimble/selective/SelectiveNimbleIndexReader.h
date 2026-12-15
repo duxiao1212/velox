@@ -205,18 +205,21 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
 
   // Builds read segments from request ranges based on filter presence.
   // Dispatches to mergeStripeRowRanges or splitStripeRowRanges.
+  // 'requestRanges' are sorted by start row.
   void buildStripeReadSegments(
       const std::vector<std::pair<velox::vector_size_t, RowRange>>&
           requestRanges);
 
-  // Builds read segments by merging overlapping row ranges.
-  // Used when no filters are present for efficient reading with seek.
+  // Builds read segments by merging overlapping row ranges, which are sorted
+  // by start row. Used when no filters are present for efficient reading with
+  // seek.
   void mergeStripeRowRanges(
       const std::vector<std::pair<velox::vector_size_t, RowRange>>&
           requestRanges);
 
-  // Builds read segments by splitting overlapping row ranges into
-  // non-overlapping segments. Used when filters are present.
+  // Builds read segments by splitting overlapping row ranges, which are sorted
+  // by start row, into non-overlapping segments. Used when filters are
+  // present.
   void splitStripeRowRanges(
       const std::vector<std::pair<velox::vector_size_t, RowRange>>&
           requestRanges);

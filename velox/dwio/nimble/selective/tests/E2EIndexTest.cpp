@@ -5302,6 +5302,111 @@ TEST_F(E2EIndexTestBase, indexLookupReadsRowsWithGapsInOnePass) {
   }
 }
 
+// Looks up key ranges that partly overlap, contain one another, repeat and
+// leave gaps, in an order other than their start rows. Without a filter, the
+// reader reads the merged ranges. With one, it reads the pieces between the
+// range bounds, each shared by the requests that cover it. Either way each
+// request returns its own rows, in key order.
+TEST_F(E2EIndexTestBase, indexLookupOverlappingRanges) {
+  constexpr int64_t kNumRows{20};
+  auto rowType = ROW({{"key", BIGINT()}, {"value", BIGINT()}});
+  std::vector<int64_t> keys(kNumRows);
+  std::iota(keys.begin(), keys.end(), 0);
+  auto batch = vectorMaker_->rowVector(
+      rowType->names(),
+      {vectorMaker_->flatVector<int64_t>(keys),
+       vectorMaker_->flatVector<int64_t>(keys)});
+  {
+    WriterOptions options;
+    options.clusterIndexConfig =
+        ClusterIndexConfigBuilder{}
+            .withKeyColumns({"key"})
+            .withSortOrders({SortOrder{.ascending = true}})
+            .withEnforceKeyOrder(true)
+            .build();
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    writer.write(batch);
+    writer.close();
+  }
+
+  // Inclusive key ranges, one per request.
+  const std::vector<std::pair<int64_t, int64_t>> ranges{
+      {12, 15}, {4, 8}, {2, 6}, {5, 5}, {4, 8}, {7, 9}, {17, 18}, {14, 14}};
+  std::vector<int64_t> lowerKeys;
+  std::vector<int64_t> upperKeys;
+  for (const auto& [lower, upper] : ranges) {
+    lowerKeys.push_back(lower);
+    upperKeys.push_back(upper);
+  }
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{
+          vectorMaker_->rowVector(
+              {"key"}, {vectorMaker_->flatVector<int64_t>(lowerKeys)}),
+          /*inclusive=*/true},
+      serializer::IndexBound{
+          vectorMaker_->rowVector(
+              {"key"}, {vectorMaker_->flatVector<int64_t>(upperKeys)}),
+          /*inclusive=*/true});
+
+  for (const bool filter : {false, true}) {
+    SCOPED_TRACE(fmt::format("filter {}", filter));
+    auto scanSpec = createScanSpec(rowType, {});
+    if (filter) {
+      // Drops keys 6 and 13.
+      scanSpec->childByName("value")->setFilter(
+          std::make_shared<BigintValuesUsingHashTable>(
+              0,
+              kNumRows,
+              std::vector<int64_t>{
+                  0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18},
+              /*nullAllowed=*/false));
+    }
+    std::vector<int64_t> expectedKeys;
+    std::vector<vector_size_t> expectedHits;
+    for (size_t request = 0; request < ranges.size(); ++request) {
+      for (auto key = ranges[request].first; key <= ranges[request].second;
+           ++key) {
+        if (filter && (key == 6 || key == 13)) {
+          continue;
+        }
+        expectedKeys.push_back(key);
+        expectedHits.push_back(static_cast<vector_size_t>(request));
+      }
+    }
+
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), std::move(scanSpec));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(rowType);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+    indexReader->startLookup(bounds, {});
+    std::vector<int64_t> outputKeys;
+    std::vector<vector_size_t> hits;
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      if (result == nullptr) {
+        break;
+      }
+      const auto* resultKeys =
+          result->output->childAt(0)->as<SimpleVector<int64_t>>();
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        outputKeys.push_back(resultKeys->valueAt(row));
+        hits.push_back(result->inputHits->as<vector_size_t>()[row]);
+      }
+    }
+    EXPECT_EQ(outputKeys, expectedKeys);
+    EXPECT_EQ(hits, expectedHits);
+  }
+}
+
 TEST_F(E2EIndexTestBase, indexReadersShareCachedTablet) {
   auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
   auto batch = vectorMaker_->rowVector(

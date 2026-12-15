@@ -572,6 +572,15 @@ void SelectiveNimbleIndexReader::prepareStripeReading(uint32_t stripeIndex) {
 
     requestRanges.emplace_back(requestIndices[i], state.stripeRowRange);
   }
+
+  // Sorts the requests by start row, so that mergeStripeRowRanges() and
+  // splitStripeRowRanges() build the read segments in one pass over them.
+  std::sort(
+      requestRanges.begin(),
+      requestRanges.end(),
+      [](const auto& lhs, const auto& rhs) {
+        return lhs.second.startRow < rhs.second.startRow;
+      });
   buildStripeReadSegments(requestRanges);
 }
 
@@ -596,50 +605,15 @@ void SelectiveNimbleIndexReader::mergeStripeRowRanges(
   NIMBLE_CHECK(!hasFilters_);
   // No filter case: merge row ranges for efficient reading with seek.
   // Each request will reference the appropriate portion of the merged read.
-
-  // Sort ranges by start row.
-  std::vector<RowRange> sortedRanges;
-  sortedRanges.reserve(requestRanges.size());
-  for (const auto& [_, range] : requestRanges) {
-    sortedRanges.push_back(range);
-  }
-  std::sort(
-      sortedRanges.begin(),
-      sortedRanges.end(),
-      [](const auto& a, const auto& b) { return a.startRow < b.startRow; });
-
-  // Merge overlapping ranges.
-  std::vector<RowRange> mergedRanges;
-  RowRange current = sortedRanges[0];
-  for (size_t i = 1; i < sortedRanges.size(); ++i) {
-    const auto& range = sortedRanges[i];
-    if (range.startRow <= current.endRow) {
-      current.endRow = std::max(current.endRow, range.endRow);
-    } else {
-      mergedRanges.push_back(current);
-      current = range;
+  // Each request falls in the one merged range that contains it.
+  for (const auto& [requestIndex, range] : requestRanges) {
+    if (readSegments_.empty() ||
+        range.startRow > readSegments_.back().rowRange.endRow) {
+      readSegments_.push_back(ReadSegment{.rowRange = range});
     }
-  }
-  mergedRanges.push_back(current);
-
-  // Create one read segment per merged range.
-  // Each segment references all requests that overlap with it.
-  for (const auto& mergedRange : mergedRanges) {
-    ReadSegment segment;
-    segment.rowRange = mergedRange;
-    for (const auto& [requestIdx, range] : requestRanges) {
-      // Check if merged range contains the request range.
-      if (mergedRange.contains(range)) {
-        segment.requestIndices.push_back(requestIdx);
-      }
-    }
-    // Each merged range must have at least one contained request.
-    NIMBLE_CHECK(
-        !segment.requestIndices.empty(),
-        "Merged range [{}, {}) has no contained requests",
-        mergedRange.startRow,
-        mergedRange.endRow);
-    readSegments_.push_back(std::move(segment));
+    auto& segment = readSegments_.back();
+    segment.rowRange.endRow = std::max(segment.rowRange.endRow, range.endRow);
+    segment.requestIndices.push_back(requestIndex);
   }
 }
 
@@ -661,27 +635,35 @@ void SelectiveNimbleIndexReader::splitStripeRowRanges(
   boundaries.erase(
       std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
 
-  // Create segments from consecutive boundary points.
+  // Creates segments from consecutive boundary points. A request covers a
+  // segment if it starts at or before the segment and ends after its start,
+  // since its end is a boundary too. Walks the requests in start row order and
+  // keeps those that cover the current segment, with their end rows.
+  std::vector<std::pair<vector_size_t, uint32_t>> coveringRequests;
+  size_t nextRangeIndex{0};
   for (size_t i = 0; i + 1 < boundaries.size(); ++i) {
-    RowRange segmentRange{boundaries[i], boundaries[i + 1]};
+    const RowRange segmentRange{boundaries[i], boundaries[i + 1]};
     NIMBLE_CHECK(!segmentRange.empty());
-
-    // Find which requests contain this segment.
-    std::vector<vector_size_t> segmentRequestIndices;
-    for (const auto& [requestIdx, range] : requestRanges) {
-      if (range.contains(segmentRange)) {
-        segmentRequestIndices.push_back(requestIdx);
-      }
+    while (nextRangeIndex < requestRanges.size() &&
+           requestRanges[nextRangeIndex].second.startRow <=
+               segmentRange.startRow) {
+      const auto& [requestIndex, range] = requestRanges[nextRangeIndex++];
+      coveringRequests.emplace_back(requestIndex, range.endRow);
     }
+    std::erase_if(coveringRequests, [&](const auto& request) {
+      return request.second <= segmentRange.startRow;
+    });
 
     // Skip segments in gaps between non-overlapping request ranges.
-    if (segmentRequestIndices.empty()) {
+    if (coveringRequests.empty()) {
       continue;
     }
-    ReadSegment segment;
+    auto& segment = readSegments_.emplace_back();
     segment.rowRange = segmentRange;
-    segment.requestIndices = std::move(segmentRequestIndices);
-    readSegments_.push_back(std::move(segment));
+    segment.requestIndices.reserve(coveringRequests.size());
+    for (const auto& [requestIndex, _] : coveringRequests) {
+      segment.requestIndices.push_back(requestIndex);
+    }
   }
 }
 
