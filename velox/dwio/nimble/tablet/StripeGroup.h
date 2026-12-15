@@ -36,6 +36,7 @@ namespace facebook::nimble {
 
 namespace serialization {
 struct StreamMajorStripeGroup;
+struct StripeMajorStripeGroup;
 } // namespace serialization
 
 /// Reads a single stripe group's per-stream metadata: the byte offset and size
@@ -46,7 +47,8 @@ class StripeGroup {
  public:
   /// Selects how a stripe group's per-stream offsets/sizes are serialized (see
   /// Footer.fbs). kRaw is the default, universally-readable layout;
-  /// kStreamMajor (per-stream encoded) is experimental. Each non-kRaw blob
+  /// kStreamMajor (per-stream encoded) and kStripeMajor (per-stripe encoded,
+  /// listing only the streams with data) are experimental. Each non-kRaw blob
   /// self-identifies via a FlatBuffers file identifier, so no separate on-disk
   /// flag is needed; a kRaw blob carries no identifier, hence an unrecognized
   /// one decodes as kRaw and pre-existing files keep reading as kRaw. The
@@ -55,6 +57,7 @@ class StripeGroup {
   enum class EncodingLayout : uint8_t {
     kRaw = 0,
     kStreamMajor = 1,
+    kStripeMajor = 2,
   };
 
   /// Composes an EncodingLayout's 4-byte FlatBuffers file identifier from a
@@ -80,6 +83,15 @@ class StripeGroup {
       'G',
       'L',
       static_cast<char>('0' + static_cast<int>(EncodingLayout::kStreamMajor)),
+      '\0'};
+
+  /// kStripeMajor blob identifier ("SGL2"), spelled out for the same reason as
+  /// kStreamMajorLayoutIdentifier.
+  static constexpr std::array<char, 5> kStripeMajorLayoutIdentifier{
+      'S',
+      'G',
+      'L',
+      static_cast<char>('0' + static_cast<int>(EncodingLayout::kStripeMajor)),
       '\0'};
 
   /// When `encodingViewDeduplicationEnabled` is true, kStreamMajor streams
@@ -116,9 +128,11 @@ class StripeGroup {
   /// `streamId`'s offsets array, which other streams may share. Stateless and
   /// safe to call concurrently. O(1), except that a stream with a stripe list
   /// first searches it, which is O(log k) for a stream with data in k stripes.
+  /// kStripeMajor searches the stream ids of the stripe instead, which is
+  /// O(log n) for a stripe with n streams with data.
   /// `streamId` must be less than streamCount(). The offset of a stream
-  /// without data in the stripe (size 0) carries no meaning. In a sparse group,
-  /// it is 0.
+  /// without data in the stripe (size 0) carries no meaning. In a sparse or
+  /// kStripeMajor group, it is 0.
   uint32_t streamOffset(uint32_t stripeIndex, uint32_t streamId) const;
 
   /// Random-access read of the byte length of `streamId` within `stripeIndex`,
@@ -130,7 +144,7 @@ class StripeGroup {
   /// to its stream-major metadata. With encoding view deduplication, streams
   /// whose encoded arrays share one payload share one view, so this can be
   /// below the number of arrays: two per stream, three in a sparse group.
-  /// Zero for kRaw.
+  /// kStripeMajor holds up to three per stripe. Zero for kRaw.
   size_t testingEncodingViewCount() const;
 
   /// Relative byte location of one stream within a stripe. A zero size means
@@ -315,12 +329,79 @@ class StripeGroup {
     std::vector<uint32_t> packedAlphabets_;
   };
 
+  // kStripeMajor: the views over each stripe's stream ids, offsets and sizes.
+  // Locating many streams of one stripe decodes its three arrays in bulk and
+  // merges the requested ids with the stripe's, so the lookup reads the
+  // stripe's metadata sequentially instead of one array per stream.
+  class StripeMajorMetadata {
+   public:
+    StripeMajorMetadata() = default;
+
+    // Builds the views of every stripe in `root` and validates each stripe's
+    // arrays.
+    StripeMajorMetadata(
+        const serialization::StripeMajorStripeGroup& root,
+        velox::memory::MemoryPool* pool);
+
+    // Returns the location of `streamId` in group-local stripe `stripeIndex`,
+    // or an absent location when the stream has no data there. Searches the
+    // stripe's stream ids without decoding them.
+    StreamMetadata location(uint32_t stripeIndex, uint32_t streamId) const;
+
+    // Writes the location of each of `streamIds` in group-local stripe
+    // `stripeIndex` to `locations`. Ids at or beyond the stream count, and
+    // streams without data in the stripe, get absent locations. When it decodes
+    // the stripe in bulk, ascending ids are matched in one pass over the
+    // stripe's ids.
+    void locations(
+        uint32_t stripeIndex,
+        std::span<const uint32_t> streamIds,
+        std::span<StreamMetadata> locations) const;
+
+    // Writes the location of every stream of group-local stripe `stripeIndex`
+    // to `locations`, which holds one entry per stream of the group.
+    void locations(uint32_t stripeIndex, std::span<StreamMetadata> locations)
+        const;
+
+    size_t numViews() const {
+      return views_.size();
+    }
+
+   private:
+    // Views of one stripe's arrays, one value per stream with data in it. All
+    // are null for a stripe without streams with data.
+    struct StripeViews {
+      EncodingView* streams{nullptr};
+      EncodingView* offsets{nullptr};
+      EncodingView* sizes{nullptr};
+    };
+
+    // Allocates the decoded arrays of a lookup.
+    velox::memory::MemoryPool* const pool_{nullptr};
+
+    // Number of streams of the group.
+    const uint32_t streamCount_{0};
+
+    // Owns the views that stripes_ point at.
+    std::vector<std::unique_ptr<EncodingView>> views_;
+
+    // Views of each stripe, indexed by group-local stripe.
+    std::vector<StripeViews> stripes_;
+  };
+
   // Builds the stream-major metadata of a kStreamMajor group with streams, or
   // returns empty metadata for any other group.
   static StreamMajorMetadata makeStreamMajorMetadata(
       EncodingLayout encodingLayout,
       std::string_view content,
       bool encodingViewDeduplicationEnabled,
+      velox::memory::MemoryPool* pool);
+
+  // Builds the stripe-major metadata of a kStripeMajor group, or returns empty
+  // metadata for any other group.
+  static StripeMajorMetadata makeStripeMajorMetadata(
+      EncodingLayout encodingLayout,
+      std::string_view content,
       velox::memory::MemoryPool* pool);
 
   const std::unique_ptr<MetadataBuffer> metadata_;
@@ -333,6 +414,7 @@ class StripeGroup {
   // auxiliary state and is safe for concurrent reads.
   const EncodingLayout encodingLayout_;
   const StreamMajorMetadata streamMajor_;
+  const StripeMajorMetadata stripeMajor_;
   uint32_t streamCount_{0};
   uint32_t stripeCount_{0};
   uint32_t firstStripe_{0};
@@ -347,6 +429,14 @@ static_assert(
 static_assert(
     static_cast<int>(StripeGroup::EncodingLayout::kStreamMajor) == 1,
     "On-disk identifier contract: kStreamMajor must stay 1.");
+static_assert(
+    StripeGroup::kStripeMajorLayoutIdentifier ==
+        StripeGroup::makeLayoutIdentifier(
+            StripeGroup::EncodingLayout::kStripeMajor),
+    "kStripeMajorLayoutIdentifier must match makeLayoutIdentifier(kStripeMajor).");
+static_assert(
+    static_cast<int>(StripeGroup::EncodingLayout::kStripeMajor) == 2,
+    "On-disk identifier contract: kStripeMajor must stay 2.");
 
 /// Returns the enumerator name (e.g. "kStreamMajor") for logging/formatting.
 std::string_view toString(StripeGroup::EncodingLayout layout);
