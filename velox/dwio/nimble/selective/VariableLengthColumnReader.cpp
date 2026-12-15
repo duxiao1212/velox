@@ -846,13 +846,11 @@ void DeduplicatedReadHelper::makeNestedRowSet(
 uint64_t DeduplicatedReadHelper::skip(uint64_t numValues) {
   VLOG(1) << "Skipping " << numValues << " values";
   const auto numRows = static_cast<velox::vector_size_t>(numValues);
-  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
-      velox::bits::nwords(numRows), columnReader_->pool_);
-  const auto* nulls = nullsBuffer->as<uint64_t>();
-  columnReader_->formatData().readNulls(
-      numRows, /*incomingNulls=*/nullptr, nullsBuffer);
-  const auto numNonNulls =
-      velox::bits::countNonNulls(nulls, /*begin=*/0, numRows);
+  const auto* nulls =
+      columnReader_->formatData().as<NimbleData>().readSkippedNulls(numRows);
+  const auto numNonNulls = nulls != nullptr
+      ? velox::bits::countNonNulls(nulls, /*begin=*/0, numRows)
+      : numValues;
   if (columnReader_->children_.empty()) {
     return numNonNulls;
   }

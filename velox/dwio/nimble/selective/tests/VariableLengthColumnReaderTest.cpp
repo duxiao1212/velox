@@ -815,7 +815,8 @@ TEST_F(VariableLengthColumnReaderTest, deduplicatedMapAllNonNullWithIsNull) {
 }
 
 // Deduplicated arrays and maps with null rows, in runs of equal rows. The
-// filter on c2 makes their readers skip 99, 3'899, 99 and 749 rows.
+// filter on c2 makes their readers skip 99, 3'899, 99 and 749 rows, so later
+// skips both reallocate and reuse the buffer of the skipped nulls.
 TEST_F(VariableLengthColumnReaderTest, deduplicatedSkipNullRows) {
   constexpr int64_t kNumRows{5'000};
   std::vector<NullableArray<int64_t>> arrays;
