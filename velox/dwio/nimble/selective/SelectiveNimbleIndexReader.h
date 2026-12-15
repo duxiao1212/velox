@@ -21,6 +21,7 @@
 #include <string_view>
 #include <vector>
 
+#include "velox/common/memory/RawVector.h"
 #include "velox/connectors/Connector.h"
 #include "velox/dwio/common/Reader.h"
 #include "velox/dwio/common/SelectiveColumnReader.h"
@@ -229,31 +230,43 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   // range.
   void prepareStripeSegmentRead();
 
-  // Reads a fragment of data from the current stripe's read segment.
-  // @param output The output vector to populate.
-  // @return Number of rows read.
-  uint64_t readStripeFragment(velox::RowVectorPtr& output);
+  // Returns how many read segments of the current stripe, starting at the
+  // current one, the column readers read in one pass. Without a filter, the
+  // next segments join the pass while their rows fit in the rows that next()
+  // can still return, since a FlatMap reads each of its keys in every pass.
+  // With a filter, or for a root reader without children, a pass reads one
+  // segment.
+  // @param maxOutputRows Maximum rows that next() returns.
+  size_t numSegmentsToRead(velox::vector_size_t maxOutputRows) const;
 
-  // Advances to the next read segment within the current stripe.
-  void advanceStripeReadSegment();
+  // Reads the next 'numSegments' read segments of the current stripe in one
+  // pass of the column readers, which skip the rows between them.
+  // @param numSegments Number of segments to read, from numSegmentsToRead().
+  // @return The rows of the segments in order.
+  velox::RowVectorPtr readStripeFragment(size_t numSegments);
+
+  // Advances past the next 'numSegments' read segments within the current
+  // stripe.
+  void advanceStripeReadSegment(size_t numSegments);
 
   // Advances to the next stripe in the iteration.
   void advanceStripe();
 
-  // Adds output data for a segment to the output chunks and tracks references.
-  // @param segment The segment that produced this output.
+  // Adds output data for the next 'numSegments' segments to the output chunks
+  // and tracks references.
+  // @param numSegments The number of segments that produced this output.
   // @param output The output data to add.
-  void addStripeSegmentOutput(
-      const ReadSegment& segment,
-      velox::RowVectorPtr output);
+  void addStripeSegmentOutput(size_t numSegments, velox::RowVectorPtr output);
 
   // Tracks output references for requests in a segment.
   // @param segment The segment containing request indices.
   // @param outputIndex Index of the output chunk.
-  // @param outputRows Number of rows in the output.
+  // @param outputOffset Row of the output chunk where the segment's rows start.
+  // @param outputRows Number of rows of the segment in the output.
   void trackStripeSegmentOutputRefs(
       const ReadSegment& segment,
       size_t outputIndex,
+      velox::vector_size_t outputOffset,
       velox::vector_size_t outputRows);
 
   // Updates pending stripe counts for requests after processing a segment.
@@ -351,6 +364,10 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   bool stripeLoaded_{false};
   std::vector<ReadSegment> readSegments_;
   size_t readSegmentIndex_{0};
+  // Rows that one pass over several read segments reads, relative to the start
+  // row of the first. A raw_vector, since the column readers load rows at SIMD
+  // width past the end, and a member, so that the passes reuse its capacity.
+  velox::raw_vector<velox::vector_size_t> sparseReadRows_;
 
   // Output state.
   std::vector<RequestState> requestStates_;

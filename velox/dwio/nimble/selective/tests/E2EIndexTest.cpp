@@ -5103,6 +5103,205 @@ TEST_F(E2EIndexTestBase, indexLookupFiltersOnUnreturnedColumn) {
   EXPECT_FALSE(indexReader->hasNext());
 }
 
+// Looks up rows of one stripe that leave gaps between them: repeated keys, a
+// range of two rows, and keys out of row order. Without a filter, the column
+// readers read the stripe in one pass and skip the gaps. With a filter, the
+// reader splits the rows at the bounds of the requests. Lookups with composite
+// or read range columns are rejected.
+TEST_F(E2EIndexTestBase, indexLookupReadsRowsWithGapsInOnePass) {
+  constexpr int32_t kNumRows{8};
+  auto rowType = ROW({
+      {"key", BIGINT()},
+      {"value", BIGINT()},
+      {"features", MAP(INTEGER(), ARRAY(BIGINT()))},
+  });
+
+  // Row 'row' holds key 'row + 1' and value '(row + 1) * 10'. Every map has
+  // feature 1, and the maps of even keys also have feature 2.
+  std::vector<int64_t> keys;
+  std::vector<int64_t> values;
+  std::vector<vector_size_t> offsets;
+  std::vector<int32_t> featureKeys;
+  std::vector<std::vector<int64_t>> featureValues;
+  for (int32_t row = 0; row < kNumRows; ++row) {
+    const int64_t key = row + 1;
+    keys.push_back(key);
+    values.push_back(key * 10);
+    offsets.push_back(static_cast<vector_size_t>(featureKeys.size()));
+    featureKeys.push_back(1);
+    featureValues.push_back({key * 10, key});
+    if (key % 2 == 0) {
+      featureKeys.push_back(2);
+      featureValues.push_back({key * 100});
+    }
+  }
+  auto batch = vectorMaker_->rowVector(
+      rowType->names(),
+      {vectorMaker_->flatVector<int64_t>(keys),
+       vectorMaker_->flatVector<int64_t>(values),
+       vectorMaker_->mapVector(
+           offsets,
+           vectorMaker_->flatVector<int32_t>(featureKeys),
+           vectorMaker_->arrayVector<int64_t>(featureValues))});
+  {
+    WriterOptions options;
+    options.clusterIndexConfig =
+        ClusterIndexConfigBuilder{}
+            .withKeyColumns({"key"})
+            .withSortOrders({SortOrder{.ascending = true}})
+            .withEnforceKeyOrder(true)
+            .build();
+    options.flatMapColumns.emplace("features", std::set<std::string>{});
+    Writer writer(
+        rowType,
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    writer.write(batch);
+    writer.close();
+  }
+
+  // Requests keys 6, 2, 6 and 8, then keys 3 to 4: rows 5, 1, 5, 7, 2 and 3.
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{
+          vectorMaker_->rowVector(
+              {"key"}, {vectorMaker_->flatVector<int64_t>({6, 2, 6, 8, 3})}),
+          /*inclusive=*/true},
+      serializer::IndexBound{
+          vectorMaker_->rowVector(
+              {"key"}, {vectorMaker_->flatVector<int64_t>({6, 2, 6, 8, 4})}),
+          /*inclusive=*/true});
+
+  struct TestParam {
+    // Keeps the rows whose value is in [20, 70], which drops key 8.
+    bool filter;
+    vector_size_t maxRowsPerRequest;
+    // Most rows that each next() returns.
+    vector_size_t maxOutputRows;
+    // The rows of 'batch' that the lookup returns, in request order.
+    std::vector<vector_size_t> expectedRows;
+    std::vector<vector_size_t> expectedHits;
+    // Passes of the column readers. Without a filter, a pass reads the row
+    // ranges 1 to 3, 5 and 7 as long as their rows fit in what next() can
+    // still return. With a filter, it reads each row range between request
+    // bounds that a request covers in a pass of its own: rows 1, 2 to 3, 5
+    // and 7.
+    int64_t expectedPasses;
+
+    std::string debugString() const {
+      return fmt::format(
+          "filter {}, maxRowsPerRequest {}, maxOutputRows {}",
+          filter,
+          maxRowsPerRequest,
+          maxOutputRows);
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {false, 0, 1'000, {5, 1, 5, 7, 2, 3}, {0, 1, 2, 3, 4, 4}, 1},
+      {false, 0, 2, {5, 1, 5, 7, 2, 3}, {0, 1, 2, 3, 4, 4}, 2},
+      {false, 1, 1'000, {5, 1, 5, 7, 2}, {0, 1, 2, 3, 4}, 1},
+      {true, 0, 1'000, {5, 1, 5, 2, 3}, {0, 1, 2, 4, 4}, 4},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto scanSpec = createScanSpec(rowType, {});
+    if (testData.filter) {
+      scanSpec->childByName("value")->setFilter(
+          std::make_shared<BigintRange>(20, 70, /*nullAllowed=*/false));
+    }
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), std::move(scanSpec));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(rowType);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+
+    indexReader->startLookup(
+        bounds, {.maxRowsPerRequest = testData.maxRowsPerRequest});
+    std::vector<vector_size_t> hits;
+    vector_size_t numRows{0};
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(testData.maxOutputRows);
+      if (result == nullptr) {
+        break;
+      }
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        ASSERT_LT(numRows + row, testData.expectedRows.size());
+        const auto expectedRow = testData.expectedRows[numRows + row];
+        EXPECT_TRUE(result->output->equalValueAt(batch.get(), row, expectedRow))
+            << result->output->toString(row) << " vs "
+            << batch->toString(expectedRow);
+        hits.push_back(result->inputHits->as<vector_size_t>()[row]);
+      }
+      numRows += result->output->size();
+    }
+    EXPECT_EQ(numRows, testData.expectedRows.size());
+    EXPECT_EQ(hits, testData.expectedHits);
+    // The reader records the decode time of each pass of the column readers.
+    const auto stats = indexReader->stats();
+    EXPECT_EQ(
+        stats
+            .at(std::string(
+                dwio::common::IndexReader::kIndexDataDecodeWallNanos))
+            .count,
+        testData.expectedPasses);
+  }
+
+  // A lookup that reads no column of the file has a root reader without
+  // children, which reads one row range per pass: rows 1 to 3, 5 and 7.
+  {
+    const auto noColumns = ROW({});
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), createScanSpec(noColumns, {}));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(noColumns);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+    indexReader->startLookup(bounds, {});
+    std::vector<vector_size_t> hits;
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      if (result == nullptr) {
+        break;
+      }
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        hits.push_back(result->inputHits->as<vector_size_t>()[row]);
+      }
+    }
+    EXPECT_THAT(hits, testing::ElementsAre(0, 1, 2, 3, 4, 4));
+    EXPECT_EQ(
+        indexReader->stats()
+            .at(std::string(
+                dwio::common::IndexReader::kIndexDataDecodeWallNanos))
+            .count,
+        3);
+  }
+
+  // Index lookups reject the columns that take the read length, which a pass
+  // of several row ranges does not set.
+  for (const auto& [columnType, error] :
+       {std::pair{
+            common::ScanSpec::ColumnType::kComposite,
+            "Index lookups do not support composite columns: value"},
+        std::pair{
+            common::ScanSpec::ColumnType::kReadRange,
+            "Index lookups do not support read range columns: value"}}) {
+    SCOPED_TRACE(fmt::format("{}", columnType));
+    auto scanSpec = createScanSpec(rowType, {});
+    scanSpec->childByName("value")->setColumnType(columnType);
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), std::move(scanSpec));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(rowType);
+    NIMBLE_ASSERT_USER_THROW(reader->createIndexReader(rowReaderOpts), error);
+  }
+}
+
 TEST_F(E2EIndexTestBase, indexReadersShareCachedTablet) {
   auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
   auto batch = vectorMaker_->rowVector(

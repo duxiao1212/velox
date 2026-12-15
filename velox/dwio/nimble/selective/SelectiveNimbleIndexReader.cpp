@@ -17,6 +17,7 @@
 #include "velox/dwio/nimble/selective/SelectiveNimbleIndexReader.h"
 
 #include <algorithm>
+#include <numeric>
 #include <utility>
 
 #include "velox/common/time/CpuWallTimer.h"
@@ -317,7 +318,22 @@ SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
           {std::string(kIndexPreloadWallNanos),
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
-      } {}
+      } {
+  // A pass of several read segments reads its rows without next(), which sets
+  // the read length that composite and read range columns take.
+  for (const auto& child : readerBase_->scanSpec()->children()) {
+    NIMBLE_USER_CHECK_NE(
+        child->columnType(),
+        common::ScanSpec::ColumnType::kComposite,
+        "Index lookups do not support composite columns: {}",
+        child->fieldName());
+    NIMBLE_USER_CHECK_NE(
+        child->columnType(),
+        common::ScanSpec::ColumnType::kReadRange,
+        "Index lookups do not support read range columns: {}",
+        child->fieldName());
+  }
+}
 
 SelectiveNimbleIndexReader::~SelectiveNimbleIndexReader() {
   columnReader_.reset();
@@ -375,12 +391,9 @@ SelectiveNimbleIndexReader::next(vector_size_t maxOutputRows) {
     // Process segments within this stripe.
     while (readSegmentIndex_ < readSegments_.size() &&
            !canProduceOutput(maxOutputRows)) {
-      auto& segment = readSegments_[readSegmentIndex_];
-      RowVectorPtr segmentOutput;
-      const uint64_t readRows = readStripeFragment(segmentOutput);
-      NIMBLE_CHECK_EQ(readRows, segment.rowRange.numRows());
-      addStripeSegmentOutput(segment, segmentOutput);
-      advanceStripeReadSegment();
+      const auto numSegments = numSegmentsToRead(maxOutputRows);
+      addStripeSegmentOutput(numSegments, readStripeFragment(numSegments));
+      advanceStripeReadSegment(numSegments);
     }
 
     advanceStripe();
@@ -721,20 +734,67 @@ void SelectiveNimbleIndexReader::initStripeColumnReader(uint32_t stripeIndex) {
   addStat(dwio::common::IndexReader::kIndexStripeLoadCpuNanos, timing.cpuNanos);
 }
 
-uint64_t SelectiveNimbleIndexReader::readStripeFragment(RowVectorPtr& output) {
-  if (readSegmentIndex_ >= readSegments_.size()) {
-    return 0;
+size_t SelectiveNimbleIndexReader::numSegmentsToRead(
+    vector_size_t maxOutputRows) const {
+  NIMBLE_CHECK_LT(readSegmentIndex_, readSegments_.size());
+
+  // With a filter, the output of a pass cannot be split among its segments. A
+  // root reader without children produces its rows only through next(), which
+  // reads consecutive rows.
+  if (hasFilters_ || columnReader_->children().empty()) {
+    return 1;
   }
+  NIMBLE_CHECK_LT(readyOutputRows_, maxOutputRows);
+  const auto remainingOutputRows =
+      static_cast<uint64_t>(maxOutputRows - readyOutputRows_);
+  uint64_t numRows = readSegments_[readSegmentIndex_].rowRange.numRows();
+  size_t numSegments = 1;
+  while (readSegmentIndex_ + numSegments < readSegments_.size()) {
+    const auto segmentRows =
+        readSegments_[readSegmentIndex_ + numSegments].rowRange.numRows();
+    if (numRows + segmentRows > remainingOutputRows) {
+      break;
+    }
+    numRows += segmentRows;
+    ++numSegments;
+  }
+  return numSegments;
+}
 
-  const auto& segment = readSegments_[readSegmentIndex_];
-  const auto rowsToRead = segment.rowRange.endRow - segment.rowRange.startRow;
-  NIMBLE_CHECK_GT(rowsToRead, 0);
-
+RowVectorPtr SelectiveNimbleIndexReader::readStripeFragment(
+    size_t numSegments) {
+  NIMBLE_CHECK_GT(numSegments, 0);
+  NIMBLE_CHECK_LE(readSegmentIndex_ + numSegments, readSegments_.size());
+  const auto& firstSegment = readSegments_[readSegmentIndex_];
   VectorPtr readOutput = makeReadOutput(outputType_, readerBase_->pool());
   CpuWallTiming timing;
   {
     CpuWallTimer timer(timing);
-    columnReader_->next(rowsToRead, readOutput, /*mutation=*/nullptr);
+    if (numSegments == 1) {
+      columnReader_->next(
+          firstSegment.rowRange.numRows(), readOutput, /*mutation=*/nullptr);
+    } else {
+      sparseReadRows_.clear();
+      for (size_t i = 0; i < numSegments; ++i) {
+        const auto& rowRange = readSegments_[readSegmentIndex_ + i].rowRange;
+        const auto numFilledRows = sparseReadRows_.size();
+        sparseReadRows_.resize(numFilledRows + rowRange.numRows());
+        std::iota(
+            sparseReadRows_.begin() + numFilledRows,
+            sparseReadRows_.end(),
+            static_cast<vector_size_t>(
+                rowRange.startRow - firstSegment.rowRange.startRow));
+      }
+
+      // Reads the rows as next() does, without its setup of deletions, which
+      // index lookups do not use, and of the read length of composite and read
+      // range columns, which the constructor rejects.
+      columnReader_->read(
+          firstSegment.rowRange.startRow,
+          RowSet(sparseReadRows_.data(), sparseReadRows_.size()),
+          /*incomingNulls=*/nullptr);
+      columnReader_->getValues(columnReader_->outputRows(), &readOutput);
+    }
   }
   addStat(
       dwio::common::IndexReader::kIndexDataDecodeWallNanos, timing.wallNanos);
@@ -742,12 +802,11 @@ uint64_t SelectiveNimbleIndexReader::readStripeFragment(RowVectorPtr& output) {
   if (readOutput->size() > 0) {
     readOutput->loadedVector();
   }
-  output = checkedPointerCast<RowVector>(readOutput);
-  return rowsToRead;
+  return checkedPointerCast<RowVector>(readOutput);
 }
 
-void SelectiveNimbleIndexReader::advanceStripeReadSegment() {
-  ++readSegmentIndex_;
+void SelectiveNimbleIndexReader::advanceStripeReadSegment(size_t numSegments) {
+  readSegmentIndex_ += numSegments;
   prepareStripeSegmentRead();
 }
 
@@ -782,16 +841,36 @@ bool SelectiveNimbleIndexReader::canProduceOutput(
 }
 
 void SelectiveNimbleIndexReader::addStripeSegmentOutput(
-    const ReadSegment& segment,
+    size_t numSegments,
     RowVectorPtr output) {
   NIMBLE_CHECK_NOT_NULL(output);
   const auto outputRows = output->size();
   if (outputRows == 0) {
-    updatePendingStripes(segment);
+    NIMBLE_CHECK_EQ(numSegments, 1);
+    updatePendingStripes(readSegments_[readSegmentIndex_]);
   } else {
     outputSegments_.emplace_back(std::move(output));
     const size_t outputIndex = outputSegments_.size() - 1;
-    trackStripeSegmentOutputRefs(segment, outputIndex, outputRows);
+    if (numSegments == 1) {
+      trackStripeSegmentOutputRefs(
+          readSegments_[readSegmentIndex_],
+          outputIndex,
+          /*outputOffset=*/0,
+          outputRows);
+    } else {
+      // A pass over several segments has no filter, so it returns every row
+      // of each segment, in order.
+      vector_size_t outputOffset{0};
+      for (size_t i = 0; i < numSegments; ++i) {
+        const auto& segment = readSegments_[readSegmentIndex_ + i];
+        const auto segmentRows =
+            static_cast<vector_size_t>(segment.rowRange.numRows());
+        trackStripeSegmentOutputRefs(
+            segment, outputIndex, outputOffset, segmentRows);
+        outputOffset += segmentRows;
+      }
+      NIMBLE_CHECK_EQ(outputOffset, outputRows);
+    }
     NIMBLE_CHECK_GT(outputSegments_[outputIndex].refCount, 0);
   }
   updateReadyOutputRequests();
@@ -800,6 +879,7 @@ void SelectiveNimbleIndexReader::addStripeSegmentOutput(
 void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
     const ReadSegment& segment,
     size_t outputIndex,
+    vector_size_t outputOffset,
     vector_size_t outputRows) {
   NIMBLE_CHECK_GT(outputRows, 0);
   const auto startRow = segment.rowRange.startRow;
@@ -821,7 +901,9 @@ void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
       state.outputRefs.emplace_back(
           RequestState::OutputReference{
               outputIndex,
-              RowRange{overlapStart - startRow, overlapEnd - startRow}});
+              RowRange{
+                  outputOffset + overlapStart - startRow,
+                  outputOffset + overlapEnd - startRow}});
       outputSegments_[outputIndex].addRef();
       state.outputRows += overlapRows;
       VELOX_DCHECK(
@@ -835,7 +917,9 @@ void SelectiveNimbleIndexReader::trackStripeSegmentOutputRefs(
   } else {
     // With filter: outputRows <= readRows. Each request in the segment
     // gets the filtered output. Apply truncation if
-    // requestOptions_.maxRowsPerRequest is set.
+    // requestOptions_.maxRowsPerRequest is set. A pass with a filter reads one
+    // segment, which starts the output.
+    NIMBLE_CHECK_EQ(outputOffset, 0);
     NIMBLE_CHECK_LE(outputRows, readRows);
 
     for (vector_size_t requestIdx : segment.requestIndices) {
