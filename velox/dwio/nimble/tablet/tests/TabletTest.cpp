@@ -43,6 +43,7 @@
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/tests/TestUtils.h"
+#include "velox/dwio/nimble/encodings/views/DictionaryEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewUtils.h"
 #include "velox/dwio/nimble/index/ChunkStatsGroup.h"
@@ -3339,17 +3340,39 @@ TEST_P(TabletTest, stripeGroupSparseLayout) {
   auto rawTablet = createTabletReader(
       writeStreams(*pool_, /*options=*/{}, kStripeCount, streamData));
 
-  // Making Trivial costly lets EliasFano encode the stripe lists, so both of
-  // findStripe's searches run.
-  for (const bool eliasFano : {false, true}) {
-    SCOPED_TRACE(fmt::format("eliasFano={}", eliasFano));
-    auto options = sparseLayoutOptions();
-    if (eliasFano) {
-      options.stripeGroupEncodingLayoutReadFactors = {
-          {nimble::EncodingType::EliasFano, 1.0},
-          {nimble::EncodingType::Trivial, 100.0},
-      };
+  struct TestParam {
+    std::string name;
+    std::vector<std::pair<nimble::EncodingType, float>> readFactors;
+    // True if EliasFano encodes the stripe lists, so both of findStripe's
+    // searches run.
+    bool eliasFanoStripeLists;
+    // True if the sizes are a Dictionary with FixedBitWidth indices, which the
+    // group reads through its packed alphabet.
+    bool dictionarySizes;
+
+    std::string debugString() const {
+      return name;
     }
+  };
+  const std::vector<TestParam> testSettings{
+      {"default", {}, false, false},
+      {"eliasFano",
+       {{nimble::EncodingType::EliasFano, 1.0},
+        {nimble::EncodingType::Trivial, 100.0}},
+       true,
+       false},
+      {"dictionary",
+       {{nimble::EncodingType::Dictionary, 1.0},
+        {nimble::EncodingType::Trivial, 100.0},
+        {nimble::EncodingType::FixedBitWidth, 100.0},
+        {nimble::EncodingType::Constant, 100.0}},
+       false,
+       true},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto options = sparseLayoutOptions();
+    options.stripeGroupEncodingLayoutReadFactors = testData.readFactors;
     const auto file =
         writeStreams(*pool_, std::move(options), kStripeCount, streamData);
 
@@ -3368,7 +3391,7 @@ TEST_P(TabletTest, stripeGroupSparseLayout) {
         nimble::EncodingPrefix::encodingType(
             {reinterpret_cast<const char*>(sharedStripes->data()),
              sharedStripes->size()}) == nimble::EncodingType::EliasFano,
-        eliasFano);
+        testData.eliasFanoStripeLists);
     EXPECT_EQ(root->stream_stripes()->Get(0)->data(), nullptr);
     EXPECT_THAT(
         decode(root->stream_sizes()->Get(0)),
@@ -3386,6 +3409,18 @@ TEST_P(TabletTest, stripeGroupSparseLayout) {
     EXPECT_THAT(
         decode(root->stream_stripes()->Get(4)), testing::ElementsAre(0));
     EXPECT_THAT(decode(root->stream_sizes()->Get(4)), testing::ElementsAre(40));
+    if (testData.dictionarySizes) {
+      const auto* sizes = root->stream_sizes()->Get(0)->data();
+      const auto view = nimble::createEncodingView(
+          {reinterpret_cast<const char*>(sizes->data()), sizes->size()},
+          pool_.get());
+      ASSERT_EQ(view->encodingType(), nimble::EncodingType::Dictionary);
+      EXPECT_EQ(
+          static_cast<const nimble::DictionaryEncodingView<uint32_t>&>(*view)
+              .indices()
+              .encodingType(),
+          nimble::EncodingType::FixedBitWidth);
+    }
 
     // The 11 arrays hold 10 distinct payloads: streams 1 and 2 share [1, 3],
     // and so one view.

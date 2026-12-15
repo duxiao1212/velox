@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -27,6 +28,7 @@
 #include <fmt/format.h>
 
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/dwio/nimble/common/FixedBitArray.h"
 #include "velox/dwio/nimble/encodings/views/EncodingView.h"
 #include "velox/dwio/nimble/tablet/MetadataBuffer.h"
 
@@ -235,6 +237,53 @@ class StripeGroup {
     }
 
    private:
+    // Marks a stream array whose view is not packed.
+    static constexpr uint32_t kNotPacked{std::numeric_limits<uint32_t>::max()};
+
+    // Marks a packed array without an alphabet.
+    static constexpr uint32_t kNoAlphabet{std::numeric_limits<uint32_t>::max()};
+
+    // A FixedBitWidth array of uint32 values, or a Dictionary of uint32 values
+    // whose indices are a FixedBitWidth array, read without its views. Reading
+    // through a view loads the view object, which lives on the heap apart from
+    // the other arrays of the stream, before the values. A lookup of all the
+    // streams of a stripe misses the cache on those objects.
+    struct PackedArray {
+      // The values, or the alphabet positions of a Dictionary, each an offset
+      // from `baseline`. Points into the payload of a view in `views_`.
+      FixedBitArray values;
+      // The value that 'values' are offsets from.
+      uint32_t baseline{0};
+      // Number of values.
+      uint32_t rowCount{0};
+      // Position of the alphabet of a Dictionary in `packedAlphabets_`, or
+      // kNoAlphabet.
+      uint32_t alphabetStart{kNoAlphabet};
+    };
+
+    // Returns `view` packed, appending the alphabet of a Dictionary to
+    // `alphabets`, or std::nullopt if `view` is neither kind of array. A
+    // Dictionary with an index past its alphabet stays unpacked, so that its
+    // view rejects the index.
+    static std::optional<PackedArray> packView(
+        const EncodingView& view,
+        std::vector<uint32_t>& alphabets);
+
+    // Returns row `row` of packed array `packedIndex`.
+    uint32_t readPacked(uint32_t packedIndex, uint32_t row) const;
+
+    // Returns row `row` of a stream array: of packed array `packedIndex`, or
+    // of `view` if the array is not packed.
+    uint32_t readArray(uint32_t packedIndex, EncodingView* view, uint32_t row)
+        const;
+
+    // Returns the position of group-local stripe `stripeIndex` in the
+    // ascending stripe list of `streamId`, or std::nullopt when the list does
+    // not contain it.
+    std::optional<uint32_t> findListedStripe(
+        uint32_t streamId,
+        uint32_t stripeIndex) const;
+
     // Views of one stream. `stripeList` lists the group-local stripes where
     // the stream has data and is null when the stream has no stripe list.
     // `offsets` and `sizes` hold one value per listed stripe, or per stripe
@@ -243,6 +292,10 @@ class StripeGroup {
       EncodingView* stripeList{nullptr};
       EncodingView* offsets{nullptr};
       EncodingView* sizes{nullptr};
+      // Indices of the arrays in `packedArrays_`, or kNotPacked.
+      uint32_t packedStripeListIndex{kNotPacked};
+      uint32_t packedOffsetsIndex{kNotPacked};
+      uint32_t packedSizesIndex{kNotPacked};
     };
 
     // Whether the group has stream_stripes, in which a size of 0 is corrupt.
@@ -253,6 +306,13 @@ class StripeGroup {
 
     // Views of each stream, indexed by stream id.
     std::vector<StreamViews> streams_;
+
+    // The FixedBitWidth and Dictionary uint32 views of the streams, packed,
+    // one per distinct view.
+    std::vector<PackedArray> packedArrays_;
+
+    // The alphabets of the packed Dictionary views, one after another.
+    std::vector<uint32_t> packedAlphabets_;
   };
 
   // Builds the stream-major metadata of a kStreamMajor group with streams, or

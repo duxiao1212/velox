@@ -23,9 +23,11 @@
 
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/views/DictionaryEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EliasFanoEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewUtils.h"
+#include "velox/dwio/nimble/encodings/views/FixedBitWidthEncodingView.h"
 #include "velox/dwio/nimble/tablet/FooterGenerated.h"
 
 #include "flatbuffers/flatbuffers.h"
@@ -173,6 +175,29 @@ void checkStripeListOrder(
 }
 #endif
 
+// Returns the row of `stripeIndex` among the `rowCount` strictly ascending
+// stripes that `readRow` returns by row, or std::nullopt if they do not hold
+// it.
+template <typename ReadRow>
+std::optional<uint32_t>
+findAscendingRow(uint32_t rowCount, uint32_t stripeIndex, ReadRow readRow) {
+  uint32_t begin{0};
+  uint32_t end{rowCount};
+  while (begin < end) {
+    const uint32_t middle = begin + (end - begin) / 2;
+    const uint32_t stripe = readRow(middle);
+    if (stripe == stripeIndex) {
+      return middle;
+    }
+    if (stripe < stripeIndex) {
+      begin = middle + 1;
+    } else {
+      end = middle;
+    }
+  }
+  return std::nullopt;
+}
+
 // Returns the position of group-local stripe `stripeIndex` in an ascending
 // stripe list, or std::nullopt when the list does not contain it.
 std::optional<uint32_t> findStripe(
@@ -191,21 +216,28 @@ std::optional<uint32_t> findStripe(
     }
     return row;
   }
-  uint32_t begin{0};
-  uint32_t end{stripeList.rowCount()};
-  while (begin < end) {
-    const uint32_t middle = begin + (end - begin) / 2;
-    const uint32_t stripe = readEncodingViewAt<uint32_t>(&stripeList, middle);
-    if (stripe == stripeIndex) {
-      return middle;
-    }
-    if (stripe < stripeIndex) {
-      begin = middle + 1;
-    } else {
-      end = middle;
+  return findAscendingRow(
+      stripeList.rowCount(), stripeIndex, [&](uint32_t row) {
+        return readEncodingViewAt<uint32_t>(&stripeList, row);
+      });
+}
+
+// Returns true if `view` is a FixedBitWidth array of uint32 values.
+bool isUint32FixedBitWidth(const EncodingView& view) {
+  return view.encodingType() == EncodingType::FixedBitWidth &&
+      view.dataType() == DataType::Uint32;
+}
+
+// Returns the largest value of `view`.
+uint64_t maxValue(const FixedBitWidthEncodingView<uint32_t>& view) {
+  const auto& values = view.fixedBitArray();
+  uint64_t maxPackedValue{0};
+  if (values.bitWidth() > 0) {
+    for (uint32_t row = 0; row < view.rowCount(); ++row) {
+      maxPackedValue = std::max<uint64_t>(maxPackedValue, values.get32(row));
     }
   }
-  return std::nullopt;
+  return view.baseline() + maxPackedValue;
 }
 
 } // namespace
@@ -386,6 +418,30 @@ StripeGroup::StreamMajorMetadata::StreamMajorMetadata(
     stream.sizes = viewFor(sizesEntry->data(), numRows);
   }
 
+  // Packs each distinct view once, as streams share views.
+  folly::F14FastMap<const EncodingView*, uint32_t> packedIndices;
+  const auto pack = [&](const EncodingView* view) {
+    if (view == nullptr) {
+      return kNotPacked;
+    }
+    if (const auto it = packedIndices.find(view); it != packedIndices.end()) {
+      return it->second;
+    }
+    auto packed = packView(*view, packedAlphabets_);
+    if (!packed.has_value()) {
+      return kNotPacked;
+    }
+    const auto packedIndex = static_cast<uint32_t>(packedArrays_.size());
+    packedArrays_.push_back(*packed);
+    packedIndices.emplace(view, packedIndex);
+    return packedIndex;
+  };
+  for (auto& stream : streams_) {
+    stream.packedStripeListIndex = pack(stream.stripeList);
+    stream.packedOffsetsIndex = pack(stream.offsets);
+    stream.packedSizesIndex = pack(stream.sizes);
+  }
+
 #ifndef NDEBUG
   // Checking the order decodes every stripe list, so only debug builds do it.
   // A list out of order only makes findStripe() miss, since its values are
@@ -413,21 +469,96 @@ std::optional<uint32_t> StripeGroup::StreamMajorMetadata::row(
     return stripeIndex;
   }
   if (lastSearch.stripeList != stream.stripeList) {
-    lastSearch = {
-        stream.stripeList, findStripe(*stream.stripeList, stripeIndex)};
+    lastSearch = {stream.stripeList, findListedStripe(streamId, stripeIndex)};
   }
   return lastSearch.row;
+}
+
+std::optional<StripeGroup::StreamMajorMetadata::PackedArray>
+StripeGroup::StreamMajorMetadata::packView(
+    const EncodingView& view,
+    std::vector<uint32_t>& alphabets) {
+  const auto packFixedBitWidth =
+      [](const FixedBitWidthEncodingView<uint32_t>& fixedBitWidth) {
+        return PackedArray{
+            .values = fixedBitWidth.fixedBitArray(),
+            .baseline = fixedBitWidth.baseline(),
+            .rowCount = fixedBitWidth.rowCount()};
+      };
+  if (isUint32FixedBitWidth(view)) {
+    return packFixedBitWidth(
+        static_cast<const FixedBitWidthEncodingView<uint32_t>&>(view));
+  }
+  if (view.encodingType() != EncodingType::Dictionary ||
+      view.dataType() != DataType::Uint32) {
+    return std::nullopt;
+  }
+  const auto& dictionary =
+      static_cast<const DictionaryEncodingView<uint32_t>&>(view);
+  if (!isUint32FixedBitWidth(dictionary.indices())) {
+    return std::nullopt;
+  }
+  const auto& indices = static_cast<const FixedBitWidthEncodingView<uint32_t>&>(
+      dictionary.indices());
+  const auto& alphabet = dictionary.alphabet();
+  if (indices.rowCount() != view.rowCount() ||
+      maxValue(indices) >= alphabet.rowCount()) {
+    return std::nullopt;
+  }
+  auto packed = packFixedBitWidth(indices);
+  packed.alphabetStart = static_cast<uint32_t>(alphabets.size());
+  alphabets.resize(alphabets.size() + alphabet.rowCount());
+  alphabet.read(
+      0, alphabet.rowCount(), alphabets.data() + packed.alphabetStart);
+  return packed;
+}
+
+uint32_t StripeGroup::StreamMajorMetadata::readPacked(
+    uint32_t packedIndex,
+    uint32_t row) const {
+  const auto& array = packedArrays_[packedIndex];
+  NIMBLE_DCHECK_LT(row, array.rowCount);
+  const uint32_t value = array.values.bitWidth() == 0
+      ? array.baseline
+      : array.baseline + array.values.get32(row);
+  return array.alphabetStart == kNoAlphabet
+      ? value
+      : packedAlphabets_[array.alphabetStart + value];
+}
+
+uint32_t StripeGroup::StreamMajorMetadata::readArray(
+    uint32_t packedIndex,
+    EncodingView* view,
+    uint32_t row) const {
+  return packedIndex != kNotPacked ? readPacked(packedIndex, row)
+                                   : readEncodingViewAt<uint32_t>(view, row);
+}
+
+std::optional<uint32_t> StripeGroup::StreamMajorMetadata::findListedStripe(
+    uint32_t streamId,
+    uint32_t stripeIndex) const {
+  const auto& stream = streams_[streamId];
+  const auto packedIndex = stream.packedStripeListIndex;
+  if (packedIndex == kNotPacked) {
+    return findStripe(*stream.stripeList, stripeIndex);
+  }
+  return findAscendingRow(
+      packedArrays_[packedIndex].rowCount, stripeIndex, [&](uint32_t row) {
+        return readPacked(packedIndex, row);
+      });
 }
 
 uint32_t StripeGroup::StreamMajorMetadata::offset(
     uint32_t streamId,
     uint32_t row) const {
-  return readEncodingViewAt<uint32_t>(streams_[streamId].offsets, row);
+  const auto& stream = streams_[streamId];
+  return readArray(stream.packedOffsetsIndex, stream.offsets, row);
 }
 
 uint32_t StripeGroup::StreamMajorMetadata::size(uint32_t streamId, uint32_t row)
     const {
-  const auto size = readEncodingViewAt<uint32_t>(streams_[streamId].sizes, row);
+  const auto& stream = streams_[streamId];
+  const auto size = readArray(stream.packedSizesIndex, stream.sizes, row);
   if (sparseLayout_) {
     NIMBLE_CHECK_FILE_GT(
         size, 0, "A sparse stripe group must store only stripes with data.");
