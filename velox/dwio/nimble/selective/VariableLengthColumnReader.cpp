@@ -843,7 +843,22 @@ void DeduplicatedReadHelper::makeNestedRowSet(
 
 // NOTE: this can actually be called in prepareRead, causing us to call
 // prepareDeduplicatedStates in succession.
-void DeduplicatedReadHelper::skip(uint64_t numValues, size_t alphabetSize) {
+uint64_t DeduplicatedReadHelper::skip(uint64_t numValues) {
+  VLOG(1) << "Skipping " << numValues << " values";
+  const auto numRows = static_cast<velox::vector_size_t>(numValues);
+  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
+      velox::bits::nwords(numRows), columnReader_->pool_);
+  const auto* nulls = nullsBuffer->as<uint64_t>();
+  columnReader_->formatData().readNulls(
+      numRows, /*incomingNulls=*/nullptr, nullsBuffer);
+  const auto numNonNulls =
+      velox::bits::countNonNulls(nulls, /*begin=*/0, numRows);
+  if (columnReader_->children_.empty()) {
+    return numNonNulls;
+  }
+
+  const auto alphabetSize = prepareDeduplicatedStates(numRows, nulls);
+
   // If read alphabet size is 0, we didn't even reach a new run, the skip is
   // no-op for the dictionary run states.
   if (alphabetSize > 0) {
@@ -864,6 +879,11 @@ void DeduplicatedReadHelper::skip(uint64_t numValues, size_t alphabetSize) {
     lastRunLength_ = lastRowLength;
     loadLastRun_ = false;
   }
+  for (auto* child : columnReader_->children_) {
+    child->seekTo(
+        columnReader_->childTargetReadOffset_, /*readsNullsOnly=*/false);
+  }
+  return numNonNulls;
 }
 
 // Make the alphabet according to the prepared read range. We might
@@ -1014,18 +1034,7 @@ void DeduplicatedArrayColumnReader::makeNestedRowSet(
 }
 
 uint64_t DeduplicatedArrayColumnReader::skip(uint64_t numValues) {
-  VLOG(1) << "Skipping " << numValues << " values";
-  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
-      velox::bits::nwords(numValues), pool_);
-  auto nulls = nullsBuffer->as<uint64_t>();
-  formatData_->readNulls(numValues, nullptr, nullsBuffer);
-  if (child_) {
-    auto alphabetSize =
-        deduplicatedReadHelper_.prepareDeduplicatedStates(numValues, nulls);
-    deduplicatedReadHelper_.skip(numValues, alphabetSize);
-    child_->seekTo(childTargetReadOffset_, false);
-  }
-  return velox::bits::countNonNulls(nulls, 0, numValues);
+  return deduplicatedReadHelper_.skip(numValues);
 }
 
 void DeduplicatedArrayColumnReader::read(
@@ -1580,23 +1589,7 @@ void DeduplicatedMapColumnReader::makeNestedRowSet(
 }
 
 uint64_t DeduplicatedMapColumnReader::skip(uint64_t numValues) {
-  VLOG(1) << "Skipping " << numValues << " values";
-  auto nullsBuffer = velox::AlignedBuffer::allocate<uint64_t>(
-      velox::bits::nwords(numValues), pool_);
-  auto nulls = nullsBuffer->as<uint64_t>();
-  formatData_->readNulls(numValues, nullptr, nullsBuffer);
-  if (keyReader_ || elementReader_) {
-    auto alphabetSize =
-        deduplicatedReadHelper_.prepareDeduplicatedStates(numValues, nulls);
-    deduplicatedReadHelper_.skip(numValues, alphabetSize);
-    if (keyReader_) {
-      keyReader_->seekTo(childTargetReadOffset_, false);
-    }
-    if (elementReader_) {
-      elementReader_->seekTo(childTargetReadOffset_, false);
-    }
-  }
-  return velox::bits::countNonNulls(nulls, 0, numValues);
+  return deduplicatedReadHelper_.skip(numValues);
 }
 
 void DeduplicatedMapColumnReader::read(
