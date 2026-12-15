@@ -283,15 +283,18 @@ void ChunkedDecoder::nextIndices(
     int32_t* data,
     int64_t count,
     const uint64_t* incomingNulls) {
-  velox::BufferPtr nullsBuffer;
+  uint64_t* nulls{nullptr};
   if (incomingNulls != nullptr) {
-    nullsBuffer = velox::allocateNulls(count, pool_, velox::bits::kNull);
+    // The encoding writes the nulls of the scattered values, which are
+    // 'incomingNulls'. Nothing reads them.
+    if (indicesNulls_ == nullptr ||
+        indicesNulls_->capacity() < velox::bits::nbytes(count)) {
+      indicesNulls_ = velox::AlignedBuffer::allocate<bool>(count, pool_);
+    }
+    nulls = indicesNulls_->asMutable<uint64_t>();
   }
   decodeNullable(
-      incomingNulls ? nullsBuffer->asMutable<uint64_t>() : nullptr,
-      reinterpret_cast<uint32_t*>(data),
-      count,
-      incomingNulls);
+      nulls, reinterpret_cast<uint32_t*>(data), count, incomingNulls);
 }
 
 void ChunkedDecoder::skip(
