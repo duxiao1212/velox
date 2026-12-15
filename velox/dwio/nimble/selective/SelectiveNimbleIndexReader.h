@@ -53,9 +53,19 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   static constexpr std::string_view kNumReusedFlatMapKeyNodes{
       "numReusedFlatMapKeyNodes"};
 
+  /// Runtime stat timing the preload of the stripes of a lookup, including
+  /// the stripe metadata it loads. Set only with
+  /// RowReaderOptions::nimbleIndexPreloadStripes(). The bytes it reads count in
+  /// ReaderOptions::dataIoStats().
+  static constexpr std::string_view kIndexPreloadWallNanos{
+      "indexPreloadWallNanos"};
+
+  /// Preloads the stripes of each lookup through `dataInput`, or reads each
+  /// stripe through the input of `readerBase` when it is null.
   SelectiveNimbleIndexReader(
       std::shared_ptr<ReaderBase> readerBase,
-      const velox::dwio::common::RowReaderOptions& options);
+      const velox::dwio::common::RowReaderOptions& options,
+      std::unique_ptr<DataInput> dataInput);
 
   /// Destroys the column reader tree first, while the FlatMap key node pool
   /// that the tree returns its key readers to is alive.
@@ -174,6 +184,15 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   // Maps each request to the stripes it needs to read from by performing
   // index lookups for all encoded key bounds.
   void resolveRequestStripes();
+
+  // Loads the projected streams of every stripe of the lookup in one
+  // DataInput batch, so that a remote store pays one round of reads for the
+  // lookup instead of one read per stripe.
+  void preloadStripeStreams();
+
+  // Frees the preloaded bytes of the stripe at 'stripeIndex_', which the
+  // lookup reads no more.
+  void releasePreloadedStripe();
 
   // Loads the current stripe if not already loaded.
   // @return True if a stripe was loaded, false if no more stripes.
@@ -295,9 +314,22 @@ class SelectiveNimbleIndexReader : public velox::dwio::common::IndexReader {
   const ClusterIndexBase* const clusterIndex_;
   const int32_t numStripes_;
 
+  // Reads the stripes of each lookup ahead of them, or null to read each stripe
+  // through the reader's input. Declared before 'preloadedStreams_', which
+  // points into it.
+  const std::unique_ptr<DataInput> dataInput_;
+
+  // The streams that each lookup preloads from its stripes, in ascending
+  // order. Empty without 'dataInput_'.
+  const std::vector<uint32_t> preloadStreamIds_;
+
   StripeStreams streams_;
 
   std::unique_ptr<velox::serializer::KeyEncoder> keyEncoder_;
+
+  // Streams of the current lookup's stripes when preloading is on. Declared
+  // before the column readers, whose input streams point into it.
+  std::unique_ptr<PreloadedStreams> preloadedStreams_;
 
   // Keeps the FlatMap key readers of the column readers of earlier stripes, so
   // the column reader of the next stripe rebinds them instead of building new

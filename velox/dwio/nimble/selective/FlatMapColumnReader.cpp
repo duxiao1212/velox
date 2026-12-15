@@ -134,8 +134,6 @@ std::vector<KeyNode<T>> makeKeyNodes(
   common::ScanSpec* keysSpec = nullptr;
   common::ScanSpec* valuesSpec = nullptr;
 
-  folly::F14FastMap<KeyValue<T>, common::ScanSpec*, KeyValueHash<T>> childSpecs;
-
   auto& nimbleType = params.nimbleType()->asFlatMap();
   int childrenCount = nimbleType.childrenCount();
 
@@ -162,40 +160,26 @@ std::vector<KeyNode<T>> makeKeyNodes(
     }
     // For a kStruct output, the streams to be read are part of the scan spec
     // already.
-    case FlatMapOutput::kStruct: {
-      for (auto& c : scanSpec.children()) {
-        T key;
-        if constexpr (std::is_same_v<T, StringView>) {
-          key = StringView(c->fieldName());
-        } else {
-          key = folly::to<T>(c->fieldName());
-        }
-        childSpecs[KeyValue<T>(key)] = c.get();
-      }
+    case FlatMapOutput::kStruct:
       break;
-    }
   }
 
   auto* keyNodePool = params.flatMapKeyNodePool();
 
   // Create column readers for each stream and populate the keyNodes vector.
+  const FlatMapKeySelection<T> keySelection(scanSpec);
   for (int i = 0; i < childrenCount; ++i) {
     KeyNode<T> node(
         parseKeyValue<T>(nimbleType.nameAt(i)),
         nimbleType.inMapDescriptorAt(i).offset());
-    common::ScanSpec* childSpec;
-    if (auto it = childSpecs.find(node.key);
-        it != childSpecs.end() && !it->second->isConstant()) {
-      childSpec = it->second;
-    } else if (outputType == FlatMapOutput::kStruct) {
-      // Column not selected in 'scanSpec', skipping it.
+    common::ScanSpec* childSpec{valuesSpec};
+    if (outputType == FlatMapOutput::kStruct) {
+      childSpec = keySelection.structChildSpec(node.key);
+    } else if (!keySelection.contains(node.key)) {
+      childSpec = nullptr;
+    }
+    if (childSpec == nullptr) {
       continue;
-    } else {
-      if (keysSpec && keysSpec->filter() &&
-          !common::applyFilter(*keysSpec->filter(), node.key.get())) {
-        continue; // Subfield pruning
-      }
-      childSpecs[node.key] = childSpec = valuesSpec;
     }
     const auto inMapStream = static_cast<int>(node.inMapStream);
     const bool hasInMap = params.streams().hasStream(inMapStream);

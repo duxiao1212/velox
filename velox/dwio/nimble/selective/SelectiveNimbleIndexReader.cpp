@@ -16,12 +16,16 @@
 
 #include "velox/dwio/nimble/selective/SelectiveNimbleIndexReader.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "velox/common/time/CpuWallTimer.h"
+#include "velox/common/time/Timer.h"
+#include "velox/dwio/nimble/common/SchemaUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
 #include "velox/dwio/nimble/selective/ColumnReader.h"
+#include "velox/dwio/nimble/selective/FlatMapColumnReader.h"
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/selective/RowSizeTracker.h"
 #include "velox/serializers/KeyEncoder.h"
@@ -152,9 +156,133 @@ void SelectiveNimbleIndexReader::OutputChunk::dropRef() {
   }
 }
 
+namespace {
+
+// Appends to 'streamIds' the value and in-map streams of each key of FlatMap
+// column 'flatMapType' that its column reader reads under 'columnSpec'.
+template <typename T>
+void appendFlatMapKeyStreamIds(
+    const FlatMapType& flatMapType,
+    const common::ScanSpec& columnSpec,
+    std::vector<uint32_t>& streamIds) {
+  const FlatMapKeySelection<T> keySelection(columnSpec);
+  for (uint32_t key = 0; key < flatMapType.childrenCount(); ++key) {
+    if (!keySelection.all() &&
+        !keySelection.contains(
+            dwio::common::flatmap::parseKeyValue<T>(flatMapType.nameAt(key)))) {
+      continue;
+    }
+    const auto valueStreamIds = projectionStreamOffsets(
+        *flatMapType.childAt(key), /*stringStreams=*/nullptr);
+    streamIds.insert(
+        streamIds.end(), valueStreamIds.begin(), valueStreamIds.end());
+    streamIds.push_back(flatMapType.inMapDescriptorAt(key).offset());
+  }
+}
+
+// Appends to 'streamIds' the streams that the column reader of FlatMap column
+// 'flatMapType', with keys of kind 'keyKind', reads under 'columnSpec': the
+// nulls, and the streams of the keys it reads. The one child without a name
+// that the writer gives an empty FlatMap to carry the value type has none.
+void appendFlatMapStreamIds(
+    const FlatMapType& flatMapType,
+    TypeKind keyKind,
+    const common::ScanSpec& columnSpec,
+    std::vector<uint32_t>& streamIds) {
+  streamIds.push_back(flatMapType.nullsDescriptor().offset());
+  if (flatMapType.childrenCount() == 1 && flatMapType.nameAt(0).empty()) {
+    return;
+  }
+  switch (keyKind) {
+    case TypeKind::TINYINT:
+      return appendFlatMapKeyStreamIds<int8_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::SMALLINT:
+      return appendFlatMapKeyStreamIds<int16_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::INTEGER:
+      return appendFlatMapKeyStreamIds<int32_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::BIGINT:
+      return appendFlatMapKeyStreamIds<int64_t>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+      return appendFlatMapKeyStreamIds<StringView>(
+          flatMapType, columnSpec, streamIds);
+    case TypeKind::BOOLEAN:
+    case TypeKind::REAL:
+    case TypeKind::DOUBLE:
+    case TypeKind::TIMESTAMP:
+    case TypeKind::HUGEINT:
+    case TypeKind::ARRAY:
+    case TypeKind::MAP:
+    case TypeKind::ROW:
+    case TypeKind::UNKNOWN:
+    case TypeKind::FUNCTION:
+    case TypeKind::OPAQUE:
+    case TypeKind::INVALID:
+      break;
+  }
+  NIMBLE_UNSUPPORTED("Unsupported FlatMap key type: {}", keyKind);
+}
+
+// Returns the streams that the column readers of a stripe of 'readerBase'
+// read under 'scanSpec', in ascending order: the root nulls, the streams of
+// the projected columns, and the stripe dictionaries they use. Leaves out
+// Hybrid FlatMap columns, whose streams depend on the groups each stripe
+// holds. Takes every stream of a ROW column, including the subfields that
+// 'scanSpec' prunes.
+std::vector<uint32_t> preloadStreamIds(
+    const ReaderBase& readerBase,
+    common::ScanSpec& scanSpec) {
+  const auto& nimbleRowType = readerBase.nimbleSchema()->asRow();
+  const auto& fileRowType = readerBase.fileSchema();
+  std::vector<uint32_t> streamIds{nimbleRowType.nullsDescriptor().offset()};
+  for (const auto& childSpec : *scanSpec.stableChildren()) {
+    if (childSpec->isConstant() || !childSpec->readFromFile()) {
+      continue;
+    }
+    const auto childIndex =
+        fileRowType->getChildIdxIfExists(childSpec->fieldName());
+    if (!childIndex.has_value()) {
+      continue;
+    }
+    const auto& childType = *nimbleRowType.childAt(*childIndex);
+    if (childType.kind() == Kind::HybridFlatMap) {
+      continue;
+    }
+    if (childType.kind() == Kind::FlatMap) {
+      appendFlatMapStreamIds(
+          childType.asFlatMap(),
+          fileRowType->childAt(*childIndex)->childAt(0)->kind(),
+          *childSpec,
+          streamIds);
+      continue;
+    }
+    const auto childStreamIds =
+        projectionStreamOffsets(childType, /*stringStreams=*/nullptr);
+    streamIds.insert(
+        streamIds.end(), childStreamIds.begin(), childStreamIds.end());
+  }
+  for (const auto& [_, dictionaryStreamId] :
+       readerBase.tablet().stripeDictionaryStreamIds(streamIds)) {
+    streamIds.push_back(dictionaryStreamId);
+  }
+
+  // Value streams can share a stripe dictionary, which repeats its id.
+  std::sort(streamIds.begin(), streamIds.end());
+  streamIds.erase(
+      std::unique(streamIds.begin(), streamIds.end()), streamIds.end());
+  return streamIds;
+}
+
+} // namespace
+
 SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
     std::shared_ptr<ReaderBase> readerBase,
-    const dwio::common::RowReaderOptions& options)
+    const dwio::common::RowReaderOptions& options,
+    std::unique_ptr<DataInput> dataInput)
     : readerBase_(std::move(readerBase)),
       options_(options),
       encodingFactory_(
@@ -172,6 +300,11 @@ SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
           *readerBase_->scanSpec())),
       clusterIndex_{readerBase_->tablet().clusterIndex()},
       numStripes_{static_cast<int32_t>(readerBase_->tablet().stripeCount())},
+      dataInput_{std::move(dataInput)},
+      preloadStreamIds_{
+          dataInput_ != nullptr
+              ? preloadStreamIds(*readerBase_, *readerBase_->scanSpec())
+              : std::vector<uint32_t>{}},
       streams_{readerBase_},
       stats_{
           {std::string(dwio::common::IndexReader::kIndexStripeLoadWallNanos),
@@ -181,6 +314,8 @@ SelectiveNimbleIndexReader::SelectiveNimbleIndexReader(
           {std::string(dwio::common::IndexReader::kIndexDataDecodeWallNanos),
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
           {std::string(dwio::common::IndexReader::kIndexDataDecodeCpuNanos),
+           velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
+          {std::string(kIndexPreloadWallNanos),
            velox::RuntimeMetric(velox::RuntimeCounter::Unit::kNanos)},
       } {}
 
@@ -206,6 +341,9 @@ void SelectiveNimbleIndexReader::startLookup(
 
   // Build stripe to request mapping.
   resolveRequestStripes();
+  if (dataInput_ != nullptr) {
+    preloadStripeStreams();
+  }
 
   // Initialize request output tracking.
   nextOutputRequest_ = 0;
@@ -331,6 +469,24 @@ void SelectiveNimbleIndexReader::resolveRequestStripes() {
   addStat(dwio::common::IndexReader::kNumIndexMatchedRows, numMatchedRows);
 }
 
+void SelectiveNimbleIndexReader::preloadStripeStreams() {
+  if (stripes_.empty()) {
+    return;
+  }
+  // TODO: Bound the memory of the preloaded streams. A lookup holds the
+  // streams of all its stripes until it reads each stripe, and with a data
+  // cache their regions stay pinned in the cache until then, so a lookup of
+  // many stripes holds many stripes' worth of memory.
+  uint64_t wallNanos{0};
+  {
+    NanosecondWallTimer timer(&wallNanos);
+    preloadedStreams_ = std::make_unique<PreloadedStreams>(
+        readerBase_->tablet(), stripes_, preloadStreamIds_, *dataInput_);
+    streams_.setPreloadedStreams(preloadedStreams_.get());
+  }
+  addStat(kIndexPreloadWallNanos, static_cast<int64_t>(wallNanos));
+}
+
 bool SelectiveNimbleIndexReader::loadStripe() {
   if (stripeLoaded_) {
     return true;
@@ -341,6 +497,7 @@ bool SelectiveNimbleIndexReader::loadStripe() {
     auto it = stripeToRequests_.find(stripeIndex);
     NIMBLE_CHECK(it != stripeToRequests_.end());
     if (it->second.empty()) {
+      releasePreloadedStripe();
       ++stripeIndex_;
       continue;
     }
@@ -604,11 +761,18 @@ void SelectiveNimbleIndexReader::prepareStripeSegmentRead() {
 
 void SelectiveNimbleIndexReader::advanceStripe() {
   if (readSegmentIndex_ >= readSegments_.size()) {
+    columnReader_.reset();
+    releasePreloadedStripe();
     ++stripeIndex_;
     stripeLoaded_ = false;
     readSegments_.clear();
     readSegmentIndex_ = 0;
-    columnReader_.reset();
+  }
+}
+
+void SelectiveNimbleIndexReader::releasePreloadedStripe() {
+  if (preloadedStreams_ != nullptr) {
+    preloadedStreams_->release(stripeIndex_);
   }
 }
 
@@ -843,6 +1007,8 @@ void SelectiveNimbleIndexReader::reset() {
   lastReadyOutputRequest_ = -1;
   readyOutputRows_ = 0;
   columnReader_.reset();
+  streams_.setPreloadedStreams(nullptr);
+  preloadedStreams_.reset();
 }
 
 folly::F14FastMap<std::string, velox::RuntimeMetric>
