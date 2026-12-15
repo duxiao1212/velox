@@ -404,6 +404,110 @@ TEST_F(NimbleDataTest, rebindScalarDecoder) {
   }
 }
 
+// Reads the values of a FlatMap key through one NimbleData across stripes, as
+// a key reader kept for a later stripe does. The writer skips the key's in-map
+// stream in the stripe where every row has the key, so setInMapDecoder()
+// drops the in-map decoder there. The NimbleData then reports no in-map bits
+// and reads nulls-only through the value stream, as one made for that stripe
+// would.
+TEST_F(NimbleDataTest, setInMapDecoder) {
+  constexpr vector_size_t kRowsPerStripe{4};
+
+  // Whether every row of each stripe has key 1. Otherwise the even rows have
+  // it.
+  const std::vector<bool> stripeHasKeyInEveryRow{false, true, false};
+  const auto numStripes = static_cast<int32_t>(stripeHasKeyInEveryRow.size());
+  std::vector<VectorPtr> batches;
+  for (int32_t stripe = 0; stripe < numStripes; ++stripe) {
+    std::vector<std::vector<std::pair<int32_t, std::optional<int64_t>>>> maps;
+    for (vector_size_t row = 0; row < kRowsPerStripe; ++row) {
+      auto& map = maps.emplace_back();
+      if (stripeHasKeyInEveryRow[stripe] || row % 2 == 0) {
+        map.emplace_back(1, stripe * 10 + row);
+      }
+      map.emplace_back(2, row);
+    }
+    batches.emplace_back(
+        makeRowVector({makeMapVector<int32_t, int64_t>(maps)}));
+  }
+  nimble::WriterOptions writerOptions;
+  writerOptions.flatMapColumns.emplace("c0", std::set<std::string>{});
+  writerOptions.skipConstantFlatMapInMapStreams = true;
+  const auto readerBase = makeReaderBase(
+      test::createNimbleFile(*rootPool(), batches, writerOptions));
+  ASSERT_EQ(readerBase->tablet().stripeCount(), stripeHasKeyInEveryRow.size());
+  const auto& flatMapType =
+      readerBase->nimbleSchema()->asRow().childAt(0)->asFlatMap();
+  std::optional<size_t> keyIndex;
+  for (size_t i = 0; i < flatMapType.childrenCount(); ++i) {
+    if (flatMapType.nameAt(i) == "1") {
+      keyIndex = i;
+    }
+  }
+  ASSERT_TRUE(keyIndex.has_value());
+  const auto inMapStream =
+      static_cast<int>(flatMapType.inMapDescriptorAt(*keyIndex).offset());
+
+  velox::common::ScanSpec isNullSpec{"1"};
+  isNullSpec.setFilter(std::make_unique<velox::common::IsNull>());
+  const EncodingFactory encodingFactory;
+  StripeStreams streams(readerBase);
+  streams.setStripe(0);
+  ChunkedDecoder inMapDecoder(
+      streams.enqueue(inMapStream),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &encodingFactory,
+      pool());
+  NimbleData nimbleData(
+      flatMapType.childAt(*keyIndex),
+      streams,
+      *pool(),
+      &inMapDecoder,
+      encodingFactory,
+      /*preserveDictionaryEncoding=*/false,
+      /*lazyColumnIo=*/false,
+      /*decodingStats=*/nullptr,
+      /*dictionaryAwareReads=*/false,
+      /*scanFastPath=*/true);
+  auto valuesDecoder = nimbleData.makeScalarDecoder();
+  nimbleData.setNullsOnlyDecoder(&valuesDecoder);
+  for (int32_t stripe = 0; stripe < numStripes; ++stripe) {
+    SCOPED_TRACE(fmt::format("stripe {}", stripe));
+    const bool hasInMap = !stripeHasKeyInEveryRow[stripe];
+    if (stripe > 0) {
+      streams.setStripe(stripe);
+      if (hasInMap) {
+        inMapDecoder.rebindStream(
+            streams.enqueue(inMapStream),
+            /*streamIndex=*/nullptr,
+            /*dictionaryAlphabetLoader=*/nullptr);
+      }
+      nimbleData.setInMapDecoder(hasInMap ? &inMapDecoder : nullptr);
+    }
+    ASSERT_EQ(streams.hasStream(inMapStream), hasInMap);
+    EXPECT_EQ(nimbleData.readsNullsOnly(isNullSpec), !hasInMap);
+    streams.load();
+    BufferPtr nulls;
+    nimbleData.readNulls(
+        kRowsPerStripe,
+        /*incomingNulls=*/nullptr,
+        nulls,
+        /*nullsOnly=*/false);
+    if (!hasInMap) {
+      EXPECT_EQ(nimbleData.inMapBuffer(), nullptr);
+      continue;
+    }
+    ASSERT_NE(nimbleData.inMapBuffer(), nullptr);
+    for (vector_size_t row = 0; row < kRowsPerStripe; ++row) {
+      EXPECT_EQ(
+          bits::isBitSet(nimbleData.inMapBuffer()->as<uint64_t>(), row),
+          row % 2 == 0)
+          << "row " << row;
+    }
+  }
+}
+
 // Builds the params of an array column and of its elements. Both refer to the
 // types of the file schema, so building them changes no reference count.
 TEST_F(NimbleDataTest, paramsReferToSchemaTypes) {

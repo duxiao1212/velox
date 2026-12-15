@@ -62,6 +62,11 @@ void ChunkedDecoder::rebindStream(
 }
 
 void ChunkedDecoder::unbindStream() {
+  // Nothing to drop if an earlier call unbound the decoder, as for the in-map
+  // decoder of a FlatMap key reader through the stripes without its stream.
+  if (input_ == nullptr) {
+    return;
+  }
   dropChunk();
   input_.reset();
   streamIndex_.reset();

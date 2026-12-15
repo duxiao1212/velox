@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h> // IWYU pragma: keep
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <folly/ScopeGuard.h>
@@ -5444,7 +5445,7 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReaders) {
 
   // A writer that skips constant in-map streams writes the in-map stream of a
   // key only in its 'h' stripes, so the reader of a key that moves between 'a'
-  // and 'h' stripes is built anew.
+  // and 'h' stripes reads the key's in-map stream only in its 'h' stripes.
   const std::vector<Column> columns{
       {{"a-aah", "aah-h", "-haha"},
        [&](int32_t stripe, int32_t key) {
@@ -5614,14 +5615,13 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReaders) {
     }
   };
 
-  // Without skipping, the feature readers are reused 7 times and the score
-  // readers 6 times. Skipping builds anew the readers of the keys that move
-  // between 'a' and 'h' stripes, which leaves 4 and 4.
+  // The feature readers are reused 7 times and the score readers 6 times,
+  // whether or not the writer skips constant in-map streams.
   const std::vector<TestParam> testSettings{
       {false, false, 13},
       {false, true, 13},
-      {true, false, 8},
-      {true, true, 8},
+      {true, false, 13},
+      {true, true, 13},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
@@ -5703,6 +5703,120 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReaders) {
     // read, for example the reader of features key 1 while stripe 1, which
     // lacks the key, loads.
     EXPECT_EQ(countingInput->maxStaleStreams(), 0);
+  }
+}
+
+// Looks up rows of two stripes with an IS NULL filter on key 1 of a FlatMap
+// read as a struct, with scanFastPath, which reads only the nulls of a key that
+// has no in-map stream. Every row of stripe 0 has key 1, and only rows 0 and 1
+// of stripe 1 do, so a writer that skips constant in-map streams gives the key
+// an in-map stream in stripe 1 only. The reader of key 1 that stripe 0 builds
+// without one rebinds to stripe 1, and must read the key's nulls from the
+// in-map stream there.
+TEST_F(E2EIndexTestBase, indexLookupRebindsKeyReaderToInMapStream) {
+  constexpr int32_t kRowsPerStripe{4};
+  auto rowType = ROW({{"key", BIGINT()}, {"scores", MAP(INTEGER(), REAL())}});
+  auto structType =
+      ROW({{"key", BIGINT()}, {"scores", ROW({"1", "2"}, REAL())}});
+  std::vector<RowVectorPtr> batches;
+  for (int32_t stripe = 0; stripe < 2; ++stripe) {
+    std::vector<int64_t> keys;
+    std::vector<vector_size_t> offsets;
+    std::vector<int32_t> mapKeys;
+    std::vector<float> mapValues;
+    for (int32_t row = 0; row < kRowsPerStripe; ++row) {
+      keys.push_back(stripe * 10 + row);
+      offsets.push_back(static_cast<vector_size_t>(mapKeys.size()));
+      if (stripe == 0 || row < 2) {
+        mapKeys.push_back(1);
+        mapValues.push_back(static_cast<float>(stripe * 10 + row));
+      }
+      mapKeys.push_back(2);
+      mapValues.push_back(static_cast<float>(stripe * 10 + row) + 0.5f);
+    }
+    batches.push_back(vectorMaker_->rowVector(
+        rowType->names(),
+        {vectorMaker_->flatVector<int64_t>(keys),
+         vectorMaker_->mapVector(
+             offsets,
+             vectorMaker_->flatVector<int32_t>(mapKeys),
+             vectorMaker_->flatVector<float>(mapValues))}));
+  }
+
+  for (const bool skipConstantInMapStreams : {false, true}) {
+    SCOPED_TRACE(
+        fmt::format("skipConstantInMapStreams {}", skipConstantInMapStreams));
+    sinkData_.clear();
+    {
+      WriterOptions options;
+      options.clusterIndexConfig =
+          ClusterIndexConfigBuilder{}
+              .withKeyColumns({"key"})
+              .withSortOrders({SortOrder{.ascending = true}})
+              .withEnforceKeyOrder(true)
+              .build();
+      options.flatMapColumns.emplace("scores", std::set<std::string>{});
+      options.skipConstantFlatMapInMapStreams = skipConstantInMapStreams;
+      options.flushPolicyFactory = []() {
+        return std::make_unique<LambdaFlushPolicy>(
+            [](const StripeProgress&) { return true; },
+            [](const StripeProgress&) { return true; });
+      };
+      Writer writer(
+          rowType,
+          std::make_unique<InMemoryWriteFile>(&sinkData_),
+          *rootPool_,
+          std::move(options));
+      for (const auto& batch : batches) {
+        writer.write(batch);
+      }
+      writer.close();
+    }
+
+    auto scanSpec = createScanSpec(structType, {});
+    scanSpec->childByName("scores")->setFlatMapAsStruct(true);
+    scanSpec->childByName("scores")->childByName("1")->setFilter(
+        std::make_unique<velox::common::IsNull>());
+    auto reader = createReader();
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(structType);
+    rowReaderOpts.setScanSpec(std::move(scanSpec));
+    rowReaderOpts.setNimbleScanFastPath(true);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+
+    // Keys 0 to 13 cover both stripes.
+    serializer::IndexBounds bounds;
+    bounds.indexColumns = {"key"};
+    bounds.set(
+        serializer::IndexBound{
+            vectorMaker_->rowVector(
+                {"key"}, {vectorMaker_->flatVector<int64_t>({0})}),
+            /*inclusive=*/true},
+        serializer::IndexBound{
+            vectorMaker_->rowVector(
+                {"key"}, {vectorMaker_->flatVector<int64_t>({13})}),
+            /*inclusive=*/true});
+    indexReader->startLookup(bounds, {});
+    std::vector<int64_t> keys;
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      ASSERT_NE(result, nullptr);
+      const auto* outputKeys =
+          result->output->childAt(0)->as<SimpleVector<int64_t>>();
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        keys.push_back(outputKeys->valueAt(row));
+      }
+    }
+    EXPECT_THAT(keys, testing::ElementsAre(12, 13));
+
+    // Stripe 1 rebinds the readers of both keys that stripe 0 built.
+    EXPECT_EQ(
+        indexReader->stats()
+            .at(std::string(
+                SelectiveNimbleIndexReader::kNumReusedFlatMapKeyNodes))
+            .sum,
+        2);
   }
 }
 

@@ -124,8 +124,16 @@ class NimbleData : public velox::dwio::common::FormatData {
   ///
   /// - scanFastPath is on.
   /// - The encodings are non-legacy.
-  /// - The column has no in-map stream, which also holds nulls.
+  /// - The current stripe has no in-map stream for the column, which also holds
+  ///   nulls.
   void setNullsOnlyDecoder(ChunkedDecoder* decoder);
+
+  /// Decodes the in-map stream of the stripe that the reader is rebound to
+  /// through 'inMapDecoder', which the caller has bound to that stream, or
+  /// treats every row as present if it is null. A writer that skips constant
+  /// in-map streams leaves a key without one in the stripes where every row has
+  /// it. Without a decoder, inMapBuffer() returns null.
+  void setInMapDecoder(ChunkedDecoder* inMapDecoder);
 
   /// Returns true if nulls-only reads are enabled and 'scanSpec' needs only the
   /// column's nulls:
@@ -188,6 +196,10 @@ class NimbleData : public velox::dwio::common::FormatData {
   // if the current stripe has no such stream.
   bool rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId);
 
+  // Returns the decoder of nulls-only reads in the current stripe: the one of
+  // setNullsOnlyDecoder(), or null if the stripe has an in-map stream.
+  ChunkedDecoder* activeNullsOnlyDecoder() const;
+
   const std::shared_ptr<const Type> nimbleType_;
 
   // Descriptor of the stream that 'nullsDecoder_' decodes: the nulls of a row
@@ -197,7 +209,6 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   StripeStreams* const streams_;
   velox::memory::MemoryPool* const pool_;
-  ChunkedDecoder* const inMapDecoder_;
   const EncodingFactory* const encodingFactory_;
   const bool lazyColumnIo_{false};
   const bool preserveDictionaryEncoding_{false};
@@ -207,8 +218,12 @@ class NimbleData : public velox::dwio::common::FormatData {
   const bool dictionaryAwareReads_{false};
   const bool scanFastPath_{false};
 
+  // Decoder of the in-map stream of the current stripe. Null if every row is
+  // present.
+  ChunkedDecoder* inMapDecoder_{nullptr};
+
   // Decoder of a scalar column's value stream (which holds its nulls), owned by
-  // the column reader. Null when nulls-only reads are disabled.
+  // the column reader. Null without scanFastPath.
   ChunkedDecoder* nullsOnlyDecoder_{nullptr};
   std::unique_ptr<ChunkedDecoder> nullsDecoder_;
   velox::BufferPtr inMap_;

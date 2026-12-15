@@ -66,39 +66,57 @@ struct KeyNode : FlatMapKeyNodeBase {
   FlatMapKeyNodePool* pool{nullptr};
 };
 
+// Makes the decoder of the in-map stream that 'inMapInput' reads, in the pool
+// of 'params'.
+std::unique_ptr<ChunkedDecoder> makeInMapDecoder(
+    std::unique_ptr<dwio::common::SeekableInputStream> inMapInput,
+    NimbleParams& params) {
+  return std::make_unique<ChunkedDecoder>(
+      std::move(inMapInput),
+      /*streamIndex=*/nullptr,
+      /*decodeValuesWithNulls=*/false,
+      &params.encodingFactory(),
+      &params.pool());
+}
+
 // Rebinds the in-map decoder and the reader of 'node', which an earlier stripe
 // built for child 'childIndex' of the FlatMap column of 'params', to the
 // stripe that 'params' reads. 'hasInMap' tells whether that stripe has the
-// key's in-map stream. Returns false, having enqueued no stream, if they
-// cannot read that stripe.
+// key's in-map stream. Makes the in-map decoder if that stripe has the stream
+// and the node has no decoder yet. Returns false, having enqueued no stream, if
+// they cannot read that stripe.
 bool rebindKeyNode(
     FlatMapKeyNodeBase& node,
     int childIndex,
     bool hasInMap,
     NimbleParams& params) {
-  // The reader of the key's values decodes the in-map stream through the
-  // decoder it was built with, or treats every row as present without one.
-  if (hasInMap != (node.inMap != nullptr)) {
-    return false;
-  }
   const auto& flatMapType = params.nimbleType()->asFlatMap();
   auto childParams = params.makeChildParams(flatMapType.childAt(childIndex));
-  childParams.setInMapDecoder(node.inMap.get());
 
   // Rebinds the reader before the in-map decoder, since a reader that fails to
   // rebind enqueues no stream.
   if (!rebindColumnReader(*node.reader, childParams)) {
     return false;
   }
+
+  // A writer that skips constant in-map streams gives a key an in-map stream
+  // only in the stripes where some row lacks it. The node keeps its in-map
+  // decoder, unbound, through the stripes without one.
   if (hasInMap) {
-    node.inMap->rebindStream(
-        params.streams().enqueue(
-            static_cast<int>(
-                flatMapType.inMapDescriptorAt(childIndex).offset()),
-            params.lazyColumnIo()),
-        /*streamIndex=*/nullptr,
-        /*dictionaryAlphabetLoader=*/nullptr);
+    auto inMapInput = params.streams().enqueue(
+        static_cast<int>(flatMapType.inMapDescriptorAt(childIndex).offset()),
+        params.lazyColumnIo());
+    if (node.inMap != nullptr) {
+      node.inMap->rebindStream(
+          std::move(inMapInput),
+          /*streamIndex=*/nullptr,
+          /*dictionaryAlphabetLoader=*/nullptr);
+    } else {
+      node.inMap = makeInMapDecoder(std::move(inMapInput), params);
+    }
   }
+  node.reader->formatData().as<NimbleData>().setInMapDecoder(
+      hasInMap ? node.inMap.get() : nullptr);
   return true;
 }
 
@@ -108,8 +126,7 @@ std::vector<KeyNode<T>> makeKeyNodes(
     const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
     NimbleParams& params,
     common::ScanSpec& scanSpec,
-    dwio::common::flatmap::FlatMapOutput outputType,
-    velox::memory::MemoryPool& memoryPool) {
+    dwio::common::flatmap::FlatMapOutput outputType) {
   using namespace dwio::common::flatmap;
   std::vector<KeyNode<T>> keyNodes;
   auto& requestedValueType = requestedType->childAt(1);
@@ -206,12 +223,8 @@ std::vector<KeyNode<T>> makeKeyNodes(
       static_cast<FlatMapKeyNodeBase&>(node) = FlatMapKeyNodeBase{};
     }
     if (hasInMap) {
-      node.inMap = std::make_unique<ChunkedDecoder>(
-          params.streams().enqueue(inMapStream, params.lazyColumnIo()),
-          /*streamIndex=*/nullptr,
-          /*decodeValuesWithNulls=*/false,
-          &params.encodingFactory(),
-          &memoryPool);
+      node.inMap = makeInMapDecoder(
+          params.streams().enqueue(inMapStream, params.lazyColumnIo()), params);
     }
     auto childParams = params.makeChildParams(nimbleType.childAt(i));
     childParams.setInMapDecoder(node.inMap.get());
@@ -247,8 +260,7 @@ class FlatMapAsStructColumnReader : public StructColumnReaderBase {
                 fileType,
                 params,
                 scanSpec,
-                dwio::common::flatmap::FlatMapOutput::kStruct,
-                *pool_)) {
+                dwio::common::flatmap::FlatMapOutput::kStruct)) {
     children_.resize(keyNodes_.size());
     for (auto& childSpec : scanSpec.children()) {
       childSpec->setSubscript(kConstantChildSpecSubscript);
@@ -323,8 +335,7 @@ class FlatMapColumnReader
                 fileType,
                 params,
                 scanSpec,
-                dwio::common::flatmap::FlatMapOutput::kFlatMap,
-                *pool_)) {
+                dwio::common::flatmap::FlatMapOutput::kFlatMap)) {
     // Instantiate and populate distinct keys vector.
     keysVector_ = BaseVector::create(
         CppToType<T>::create(),
@@ -458,8 +469,7 @@ class FlatMapAsMapColumnReader : public StructColumnReaderBase {
                 fileType,
                 params,
                 scanSpec,
-                dwio::common::flatmap::FlatMapOutput::kMap,
-                *pool_)) {}
+                dwio::common::flatmap::FlatMapOutput::kMap)) {}
 
   void read(int64_t offset, const RowSet& rows, const uint64_t* incomingNulls)
       override {
